@@ -1,0 +1,425 @@
+diff --git a/.github/workflows/build-x64.yml b/.github/workflows/build-x64.yml
+new file mode 100644
+index 0000000..8198e78
+--- /dev/null
++++ b/.github/workflows/build-x64.yml
+@@ -0,0 +1,14 @@
++name: Build OpenParrot64
++on: [push, workflow_dispatch]
++jobs:
++  build:
++    runs-on: windows-2022
++    steps:
++      - uses: actions/checkout@v4
++      - uses: microsoft/setup-msbuild@v2
++      - run: .\premake5.exe vs2019
++      - run: msbuild OpenParrot.sln /m /t:OpenParrot /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143
++      - uses: actions/upload-artifact@v4
++        with:
++          name: OpenParrot64
++          path: build/bin/release/OpenParrot64.dll
+diff --git a/OpenParrot/src/Functions/Games/ES3X/WMMT5DXPlus.cpp b/OpenParrot/src/Functions/Games/ES3X/WMMT5DXPlus.cpp
+index 8f87f4c..5398353 100644
+--- a/OpenParrot/src/Functions/Games/ES3X/WMMT5DXPlus.cpp
++++ b/OpenParrot/src/Functions/Games/ES3X/WMMT5DXPlus.cpp
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <fstream>
+ #include "MinHook.h"
++#include "Wmmt5Card.h"
+ #include <Utility/Hooking.Patterns.h>
+ #include <chrono>
+ #include <thread>
+@@ -1770,6 +1771,14 @@ static InitFunction Wmmt5Func([]()
+ 
+ 	GenerateDongleDataDxp(isTerminal);
+ 
++	// BANAPASSPORT reader/writer and IC card vendor
++	wmmt5card::InstallReader(ToBool(config["General"]["Auto Scan Banapass"]));
++	if (ToBool(config["General"]["Card Vendor Emulation"]))
++	{
++		auto vendor = hook::pattern("40 53 48 83 EC 20 83 B9 94 00 00 00 00 48 8B D9 74 50 E8 ? ? ? ? 84 C0 74 47 E8");
++		wmmt5card::InstallVendor(vendor.size() == 1 ? vendor.get_first<void>() : nullptr);
++	}
++
+ 	// Prevents game from setting time, thanks pockywitch!
+ 	MH_CreateHookApi(L"KERNEL32", "SetSystemTime", Hook_SetSystemTime, reinterpret_cast<LPVOID*>(&pSetSystemTime));
+ 
+diff --git a/OpenParrot/src/Functions/Games/ES3X/Wmmt5Card.cpp b/OpenParrot/src/Functions/Games/ES3X/Wmmt5Card.cpp
+new file mode 100644
+index 0000000..1fc6113
+--- /dev/null
++++ b/OpenParrot/src/Functions/Games/ES3X/Wmmt5Card.cpp
+@@ -0,0 +1,348 @@
++// Card data layout and callback behaviour follow BanapassEmu.cpp, forked from
++// https://github.com/shiibe/OpenBanapass
++#ifdef _M_AMD64
++#include <windows.h>
++#include <atomic>
++#include <chrono>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <random>
++#include <string>
++#include <thread>
++#include "MinHook.h"
++#include "Wmmt5Card.h"
++
++namespace
++{
++	constexpr int TAP_KEY = 'C';
++	constexpr int DISPENSE_KEY = 'N';
++	constexpr size_t ACCESS_CODE_LENGTH = 20;
++	constexpr size_t CHIP_ID_LENGTH = 32;
++
++	using TouchCallback = void (*)(int, int, void*, void*);
++	using StatusCallback = void (*)(int, int, void*);
++
++	struct Card
++	{
++		std::string accessCode;
++		std::string chipId;
++	};
++
++	struct TouchRequest
++	{
++		bool active = false;
++		UINT device = 0;
++		TouchCallback callback = nullptr;
++		void* userData = nullptr;
++	};
++
++	std::mutex stateLock;
++	TouchRequest touch;
++	std::wstring dispensedCard; // issued by the vendor and not yet tapped
++	bool autoScanEnabled = false;
++	std::atomic<bool> workerStarted{ false };
++
++	std::wstring GameDir()
++	{
++		wchar_t path[MAX_PATH] = {};
++		GetModuleFileNameW(nullptr, path, MAX_PATH);
++		std::wstring dir(path);
++		return dir.substr(0, dir.find_last_of(L"\\/") + 1);
++	}
++
++	void Log(const char* format, ...)
++	{
++		static std::mutex logLock;
++		static std::string last;
++		char line[512];
++		va_list args;
++		va_start(args, format);
++		vsnprintf(line, sizeof(line), format, args);
++		va_end(args);
++
++		std::lock_guard<std::mutex> guard(logLock);
++		if (last == line) // the game repeats some calls every frame
++			return;
++		last = line;
++
++		FILE* file = _wfopen((GameDir() + L"bngrw_emu.log").c_str(), L"a");
++		if (!file)
++			return;
++		SYSTEMTIME now;
++		GetLocalTime(&now);
++		fprintf(file, "%02d:%02d:%02d.%03d %s\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, line);
++		fclose(file);
++	}
++
++	bool ValidField(const std::string& value, size_t length, const char* allowed)
++	{
++		return value.size() == length && value.find_first_not_of(allowed) == std::string::npos;
++	}
++
++	std::string RandomString(size_t length, const char* alphabet)
++	{
++		std::random_device random;
++		std::uniform_int_distribution<size_t> pick(0, strlen(alphabet) - 1);
++		std::string value;
++		while (value.size() < length)
++			value += alphabet[pick(random)];
++		return value;
++	}
++
++	// Never overwrites an existing file.
++	bool CreateCardFile(const std::wstring& path)
++	{
++		const std::string text = "[card]\r\naccessCode=" + RandomString(ACCESS_CODE_LENGTH, "0123456789")
++			+ "\r\nchipId=" + RandomString(CHIP_ID_LENGTH, "0123456789ABCDEF") + "\r\n";
++
++		HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
++		if (file == INVALID_HANDLE_VALUE)
++			return false;
++		DWORD written = 0;
++		const bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
++		CloseHandle(file);
++		return ok;
++	}
++
++	bool ReadCard(const std::wstring& path, Card& card)
++	{
++		wchar_t value[64];
++		auto read = [&](const wchar_t* key)
++		{
++			GetPrivateProfileStringW(L"card", key, L"", value, 64, path.c_str());
++			std::string narrow;
++			for (const wchar_t* c = value; *c; ++c)
++				narrow += *c < 128 ? static_cast<char>(*c) : '?';
++			return narrow;
++		};
++		card.accessCode = read(L"accessCode");
++		card.chipId = read(L"chipId");
++		return ValidField(card.accessCode, ACCESS_CODE_LENGTH, "0123456789")
++			&& ValidField(card.chipId, CHIP_ID_LENGTH, "0123456789ABCDEFabcdef");
++	}
++
++	void Dispense()
++	{
++		const std::wstring dir = GameDir() + L"cards";
++		CreateDirectoryW(dir.c_str(), nullptr);
++
++		SYSTEMTIME now;
++		GetLocalTime(&now);
++		wchar_t name[64];
++		swprintf(name, 64, L"\\card_%04d%02d%02d_%02d%02d%02d_%03d.ini",
++			now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
++
++		if (!CreateCardFile(dir + name))
++		{
++			Log("vendor: could not create a card in .\\cards (error %lu)", GetLastError());
++			return;
++		}
++		std::lock_guard<std::mutex> guard(stateLock);
++		dispensedCard = dir + name;
++		Log("vendor: dispensed cards\\%ls", name + 1);
++	}
++
++	void Deliver(const TouchRequest& request, const Card& card)
++	{
++		unsigned char data[168] = {
++			0x01, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++			0x92, 0x2E, 0x58, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++			0x00, 0x00, 0x00, 0x00, 0x7F, 0x5C, 0x97, 0x44, 0xF0, 0x88, 0x04, 0x00,
++			0x43, 0x26, 0x2C, 0x33, 0x00, 0x04, 0x06, 0x10, 0x30, 0x30, 0x30, 0x30,
++			0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
++			0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
++			0x30, 0x30, 0x30, 0x30, 0x00, 0x00, 0x00, 0x00, 0x30, 0x30, 0x30, 0x30,
++			0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
++			0x30, 0x30, 0x30, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++			0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++			0x4E, 0x42, 0x47, 0x49, 0x43, 0x36, 0x00, 0x00, 0xFA, 0xE9, 0x69, 0x00,
++			0xF6, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++		};
++		memcpy(data + 0x2C, card.chipId.c_str(), card.chipId.size() + 1);
++		memcpy(data + 0x50, card.accessCode.c_str(), card.accessCode.size() + 1);
++		request.callback(static_cast<int>(request.device), 0, data, request.userData);
++	}
++
++	// One polling thread for the whole session; requests only update shared state.
++	void Worker()
++	{
++		bool dispenseWasDown = false;
++		for (;;)
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(50));
++
++			const bool dispenseDown = (GetAsyncKeyState(DISPENSE_KEY) & 0x8000) != 0;
++			if (dispenseDown && !dispenseWasDown)
++				Dispense();
++			dispenseWasDown = dispenseDown;
++
++			const bool tapDown = (GetAsyncKeyState(TAP_KEY) & 0x8000) != 0;
++			TouchRequest request;
++			std::wstring path;
++			{
++				std::lock_guard<std::mutex> guard(stateLock);
++				if (!touch.active || !(tapDown || autoScanEnabled))
++					continue;
++				request = touch;
++				path = dispensedCard.empty() ? GameDir() + L"card.ini" : dispensedCard;
++			}
++
++			if (path == GameDir() + L"card.ini" && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
++				CreateCardFile(path);
++
++			Card card;
++			if (!ReadCard(path, card))
++			{
++				Log("reader: card file invalid, need [card] accessCode (20 digits) and chipId (32 hex)");
++				continue;
++			}
++			{
++				std::lock_guard<std::mutex> guard(stateLock);
++				if (!touch.active) // cancelled while the file was being read
++					continue;
++				touch.active = false;
++				dispensedCard.clear();
++			}
++			Log("reader: card read on device %u", request.device);
++			Deliver(request, card);
++		}
++	}
++
++	void CompleteLater(StatusCallback callback, UINT device, void* userData)
++	{
++		if (!callback)
++			return;
++		std::thread([=]
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++			callback(static_cast<int>(device), 0, userData);
++		}).detach();
++	}
++
++	// bngrw.dll exports. Return values match BanapassEmu.cpp.
++	ULONGLONG ReqAttach(UINT device, const char* port, int a3, int a4, StatusCallback callback, void* userData)
++	{
++		Log("BngRwAttach(device=%u, port=%s, %d, %d)", device, port ? port : "(null)", a3, a4);
++		// The completion status is always reported for device 0 upstream.
++		CompleteLater(callback, 0, userData);
++		return 1;
++	}
++	int DevReset(UINT device, StatusCallback callback, void* userData)
++	{
++		Log("BngRwDevReset(device=%u)", device);
++		CompleteLater(callback, 0, userData);
++		return 1;
++	}
++	int ReqAction(UINT device, UINT action, StatusCallback callback, void* userData)
++	{
++		Log("BngRwReqAction(device=%u, action=%u)", device, action);
++		CompleteLater(callback, 0, userData);
++		return action == 0 ? 1 : -1;
++	}
++	int ReqWaitTouch(UINT device, int timeout, UINT a3, TouchCallback callback, void* userData)
++	{
++		Log("BngRwReqWaitTouch(device=%u, timeout=%d, %u)", device, timeout, a3);
++		if (!workerStarted.exchange(true))
++			std::thread(Worker).detach();
++		std::lock_guard<std::mutex> guard(stateLock);
++		touch = { callback != nullptr, device, callback, userData };
++		return -1;
++	}
++	int ReqCancel(UINT device)
++	{
++		Log("BngRwReqCancel(device=%u)", device);
++		if (device > 7)
++			return -100;
++		std::lock_guard<std::mutex> guard(stateLock);
++		if (touch.device == device)
++			touch.active = false;
++		return 1;
++	}
++	long Init() { Log("BngRwInit()"); return 0; }
++	void Fin() { Log("BngRwFin()"); }
++	ULONGLONG ReqSetLedPower() { return 0; }
++	ULONGLONG ExReadMifareAllBlock() { Log("BngRwExReadMifareAllBlock()"); return 0xffffff9c; }
++	UINT GetFwVersion(UINT) { return 0; }
++	UINT GetStationID(UINT) { return 0; }
++	const char* ApiVersion() { return "Ver 1.6.0"; }
++	ULONGLONG IsCmdExec(UINT) { return 0xFFFFFFFF; }
++	UINT GetTotalRetryCount(UINT) { return 0; }
++	int ReqLed(UINT, UINT, ULONGLONG, ULONGLONG) { return 1; }
++	int ReqBeep(UINT, UINT, ULONGLONG, ULONGLONG) { return 1; }
++	int ReqAiccAuth(UINT device, int, UINT, int*, ULONGLONG, ULONGLONG, ULONGLONG*) { Log("BngRwReqAiccAuth(device=%u)", device); return 1; }
++	int ReqFwCleanup(UINT, ULONGLONG, ULONGLONG) { return 1; }
++	int ReqFwVersionup(UINT, ULONGLONG, ULONGLONG, ULONGLONG) { return 1; }
++	int ReqLatchID(UINT device, ULONGLONG, ULONGLONG) { Log("BngRwReqLatchID(device=%u)", device); return device < 8 ? -100 : 1; }
++	int ReqSendMailTo(UINT device, int, UINT, int*, char* e, char*, char*, char*, ULONGLONG, ULONGLONG) { return device > 7 || !e ? -100 : 1; }
++	int ReqSendUrlTo(UINT device, int, UINT, int*, char* e, char*, ULONGLONG, ULONGLONG) { return device > 7 || !e ? -100 : 1; }
++
++	// Card vendor: the game keeps the vendor state in its own object; 2 = ready.
++	using VendorUpdate = uint64_t (*)(uint8_t*);
++	VendorUpdate originalVendorUpdate = nullptr;
++
++	uint64_t HookVendorUpdate(uint8_t* self)
++	{
++		const uint64_t result = originalVendorUpdate(self);
++		if (self)
++		{
++			*reinterpret_cast<uint32_t*>(self + 0x6F0) = 2;
++			*reinterpret_cast<uint32_t*>(self + 0x700) = 2;
++			Log("vendor: reporting ready, cards in stock");
++		}
++		return result;
++	}
++}
++
++namespace wmmt5card
++{
++	bool InstallReader(bool autoScan)
++	{
++		autoScanEnabled = autoScan;
++		LoadLibraryW(L"bngrw.dll");
++
++		const struct { const char* name; void* hook; } hooks[] = {
++#define HOOK(n, f) { n, reinterpret_cast<void*>(&f) }
++			HOOK("BngRwAttach", ReqAttach), HOOK("BngRwDevReset", DevReset),
++			HOOK("BngRwExReadMifareAllBlock", ExReadMifareAllBlock), HOOK("BngRwFin", Fin),
++			HOOK("BngRwGetFwVersion", GetFwVersion), HOOK("BngRwGetStationID", GetStationID),
++			HOOK("BngRwGetTotalRetryCount", GetTotalRetryCount), HOOK("BngRwGetVersion", ApiVersion),
++			HOOK("BngRwInit", Init), HOOK("BngRwIsCmdExec", IsCmdExec),
++			HOOK("BngRwReqAction", ReqAction), HOOK("BngRwReqAiccAuth", ReqAiccAuth),
++			HOOK("BngRwReqBeep", ReqBeep), HOOK("BngRwReqCancel", ReqCancel),
++			HOOK("BngRwReqFwCleanup", ReqFwCleanup), HOOK("BngRwReqFwVersionup", ReqFwVersionup),
++			HOOK("BngRwReqLatchID", ReqLatchID), HOOK("BngRwReqLed", ReqLed),
++			HOOK("BngRwReqSendMailTo", ReqSendMailTo), HOOK("BngRwReqSendUrlTo", ReqSendUrlTo),
++			HOOK("BngRwReqSetLedPower", ReqSetLedPower), HOOK("BngRwReqWaitTouch", ReqWaitTouch),
++#undef HOOK
++		};
++
++		bool ok = true;
++		for (const auto& entry : hooks)
++		{
++			LPVOID target = nullptr;
++			if (MH_CreateHookApiEx(L"bngrw.dll", entry.name, entry.hook, nullptr, &target) != MH_OK
++				|| MH_EnableHook(target) != MH_OK)
++			{
++				Log("reader: could not hook %s", entry.name);
++				ok = false;
++			}
++		}
++		Log("reader emulation %s, auto scan %s", ok ? "ready" : "INCOMPLETE", autoScan ? "on" : "off");
++		return ok;
++	}
++
++	bool InstallVendor(void* vendorStatusFunc)
++	{
++		const bool ok = vendorStatusFunc
++			&& MH_CreateHook(vendorStatusFunc, reinterpret_cast<void*>(&HookVendorUpdate), reinterpret_cast<void**>(&originalVendorUpdate)) == MH_OK
++			&& MH_EnableHook(vendorStatusFunc) == MH_OK;
++		Log("vendor status hook %s", ok ? "installed" : "NOT installed");
++		return ok;
++	}
++}
++#endif
+diff --git a/OpenParrot/src/Functions/Games/ES3X/Wmmt5Card.h b/OpenParrot/src/Functions/Games/ES3X/Wmmt5Card.h
+new file mode 100644
+index 0000000..194152a
+--- /dev/null
++++ b/OpenParrot/src/Functions/Games/ES3X/Wmmt5Card.h
+@@ -0,0 +1,18 @@
++#pragma once
++#ifdef _M_AMD64
++
++// BANAPASSPORT reader/writer (bngrw.dll) and IC card vendor emulation for WMMT5DX+.
++// All files live next to the game executable:
++//   card.ini       card presented to the reader
++//   cards\*.ini    cards issued by the emulated vendor
++//   bngrw_emu.log  calls made by the game
++namespace wmmt5card
++{
++	// Hooks the bngrw.dll exports. MH_Initialize() must already have been called.
++	// Returns false if bngrw.dll or any of its exports could not be hooked.
++	bool InstallReader(bool autoScan);
++
++	// vendorStatusFunc is the game's card vendor status update function.
++	bool InstallVendor(void* vendorStatusFunc);
++}
++#endif
