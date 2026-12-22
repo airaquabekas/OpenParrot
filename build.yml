@@ -1,0 +1,23 @@
+name: Build Project
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Download your repository code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. (Optional) Apply the .patch file if you uploaded it directly instead of applying locally
+      - name: Apply patch
+        run: git apply path/to/your-file.patch
+
+      # 3. Compile your code (replace with your language's build command)
+      - name: Compile
+        run: |
+          make
